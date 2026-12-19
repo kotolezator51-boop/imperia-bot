@@ -1,0 +1,107 @@
+await message.answer(
+        "<b>🤖 Команды:</b>\n\n"
+        "/stats — своя статистика\n"
+        "/stats в ответ на сообщение — статистика участника\n"
+        "/help — справка\n\n"
+        "<b>Как работают сердца:</b>\n"
+        "❤️ Сообщения дают +1 сердце каждые 20 минут (макс. 7)\n"
+        "💔 Молчание — каждые 2 часа −1 сердце\n"
+        "🌙 С 22:00 до 10:00 сердца не меняются\n"
+        "📊 Дневная статистика сбрасывается в полночь, сердца — нет"
+    )
+
+
+# ============ ACTIVITY TRACKING ============
+ACTIVITY_TYPES = {
+    "text", "photo", "video", "sticker", "animation",
+    "voice", "video_note", "audio", "document",
+    "location", "contact", "poll", "dice", "game",
+}
+
+
+@router.message()
+async def on_activity(message: Message):
+    if message.chat.type == "private":
+        return
+    if not message.from_user or message.from_user.is_bot:
+        return
+    if message.content_type not in ACTIVITY_TYPES:
+        return
+
+    now = now_local()
+    today = now.date().isoformat()
+
+    user = storage.ensure_user(
+        message.chat.id,
+        message.from_user.id,
+        message.from_user.username,
+        message.from_user.full_name,
+    )
+
+    if user["daily_date"] != today:
+        user["daily_messages"] = 0
+        user["daily_date"] = today
+
+    user["daily_messages"] += 1
+    user["total_messages"] += 1
+    user["last_message_at"] = now.isoformat()
+    user["pending_losses"] = 0
+
+    if not is_quiet_hours(now):
+        last_gain = datetime.fromisoformat(user["last_heart_gain"])
+        if (now - last_gain).total_seconds() >= HEART_GAIN_INTERVAL_MIN * 60:
+            if user["hearts"] < MAX_HEARTS:
+                user["hearts"] += 1
+                user["total_hearts"] += 1
+                user["last_heart_gain"] = now.isoformat()
+
+    storage.save()
+
+
+# ============ DECAY LOOP ============
+async def heart_decay_loop():
+    log.info("Decay task started")
+    while True:
+        try:
+            await asyncio.sleep(DECAY_CHECK_SEC)
+            now = now_local()
+            changed = False
+            for chat_id, chat_data in storage.data["chats"].items():
+                for uid, user in chat_data.get("users", {}).items():
+                    try:
+                        last_msg = datetime.fromisoformat(user["last_message_at"])
+                        active_sec = compute_active_seconds(last_msg, now)
+                        expected = active_sec // (HEART_LOSS_INTERVAL_MIN * 60)
+                        current = user.get("pending_losses", 0)
+                        if expected > current:
+                            to_lose = expected - current
+                            user["hearts"] = max(0, user["hearts"] - to_lose)
+                            user["pending_losses"] = expected
+                            changed = True
+                    except Exception as e:
+                        log.warning(f"Decay error uid={uid}: {e}")
+            if changed:
+                storage.save()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Decay loop error")
+
+
+# ============ MAIN ============
+async def main():
+    log.info(f"Start bot (TZ=UTC+{TZ_OFFSET_HOURS}, quiet {QUIET_START_HOUR}:00-{QUIET_END_HOUR}:00)")
+    decay_task = asyncio.create_task(heart_decay_loop())
+    try:
+        await bot.delete_webhook(drop_pending_updates=True)
+        await dp.start_polling(bot)
+    finally:
+        decay_task.cancel()
+        try:
+            await decay_task
+        except asyncio.CancelledError:
+            pass
+
+
+if name == "main":
+    asyncio.run(main())
